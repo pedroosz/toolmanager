@@ -1,6 +1,9 @@
 package selector
 
-import "github.com/pedroosz/toolmanager/internal/registry"
+import (
+	"github.com/pedroosz/toolmanager/internal/classifier"
+	"github.com/pedroosz/toolmanager/internal/registry"
+)
 
 // Result holds the output of tool selection: which tools are always loaded
 // and which are deferred for discovery via tool search.
@@ -30,9 +33,57 @@ func New(reg *registry.Registry) *Selector {
 	}
 }
 
+// SelectWithIntent builds the tool split for the intent-decomposition flow:
+// essentials + page-domain tools + tools from the classifier's chosen domains.
+// When the intent is ambiguous, it widens to every tool — safer to let the
+// model sort through a larger set than to miss the right one entirely.
+//
+// Deferred here means "not shipped to the model on this request" — unlike the
+// tool-search approach, there is no on-demand discovery to fall back on.
+func (s *Selector) SelectWithIntent(page string, intent classifier.Intent) Result {
+	include := make(map[string]bool)
+
+	for name := range s.alwaysLoad {
+		include[name] = true
+	}
+
+	if domains, ok := s.pageMapping[page]; ok {
+		for _, d := range domains {
+			for _, t := range s.registry.ByDomain(d) {
+				include[t.Name] = true
+			}
+		}
+	}
+
+	if intent.Ambiguous {
+		for _, t := range s.registry.All() {
+			include[t.Name] = true
+		}
+	} else {
+		for _, d := range intent.Domains {
+			for _, t := range s.registry.ByDomain(d) {
+				include[t.Name] = true
+			}
+		}
+	}
+
+	var result Result
+	for _, t := range s.registry.All() {
+		if include[t.Name] {
+			result.NonDeferred = append(result.NonDeferred, t)
+		} else {
+			result.Deferred = append(result.Deferred, t)
+		}
+	}
+	return result
+}
+
 // Select returns the non-deferred/deferred split for a given CRM page.
 // An empty page string means no page context is available — only the
 // always-loaded tools will be non-deferred.
+//
+// This is the legacy page-only selection path. The intent-decomposition
+// flow uses SelectWithIntent.
 func (s *Selector) Select(page string) Result {
 	nonDeferredSet := make(map[string]bool)
 

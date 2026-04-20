@@ -15,6 +15,12 @@ type MockClient struct {
 	// pops the first response. If empty, a default response is returned.
 	Responses []MockResponse
 
+	// ClassifyResponses is a separate queue for requests that force
+	// tool_choice on the "classify_intent" tool. Lets tests script the
+	// two-pass intent-decomposition flow without the classifier and the
+	// execution call stealing each other's responses.
+	ClassifyResponses []MockResponse
+
 	// TokenCountOverride, if set, is returned by CountTokens instead of estimating.
 	TokenCountOverride *TokenCount
 }
@@ -31,8 +37,16 @@ func NewMockClient() *MockClient {
 }
 
 // CreateMessage records the request and returns the next queued response.
+// Classifier calls (tool_choice forced on classify_intent) consume from
+// ClassifyResponses; everything else consumes from Responses.
 func (m *MockClient) CreateMessage(_ context.Context, req MessageRequest) (*MessageResponse, error) {
 	m.Requests = append(m.Requests, req)
+
+	if isClassifyRequest(req) && len(m.ClassifyResponses) > 0 {
+		resp := m.ClassifyResponses[0]
+		m.ClassifyResponses = m.ClassifyResponses[1:]
+		return resp.Response, resp.Err
+	}
 
 	if len(m.Responses) > 0 {
 		resp := m.Responses[0]
@@ -41,6 +55,12 @@ func (m *MockClient) CreateMessage(_ context.Context, req MessageRequest) (*Mess
 	}
 
 	return m.defaultResponse(), nil
+}
+
+func isClassifyRequest(req MessageRequest) bool {
+	return req.ToolChoice != nil &&
+		req.ToolChoice.Type == "tool" &&
+		req.ToolChoice.Name == "classify_intent"
 }
 
 // CountTokens records the request and returns a token count.
@@ -136,6 +156,38 @@ func MockToolSearchResponse(searchQuery string, discoveredTools []string, toolTo
 			InputTokens:  800,
 			OutputTokens: 100,
 		},
+	}
+}
+
+// MockClassifyResponse builds a response that looks like the model called
+// the forced classify_intent tool with the given domains and confidence.
+func MockClassifyResponse(domains []string, confidence float64, ambiguous bool) *MessageResponse {
+	domainAnys := make([]any, len(domains))
+	for i, d := range domains {
+		domainAnys[i] = d
+	}
+	return &MessageResponse{
+		ID:         "msg_mock_classify",
+		Type:       "message",
+		Role:       "assistant",
+		Model:      "claude-haiku-4-5-20251001",
+		StopReason: "tool_use",
+		Content: []ContentBlock{
+			{
+				Type: "tool_use",
+				ToolUse: &ToolUseBlock{
+					ID:   "toolu_classify_001",
+					Name: "classify_intent",
+					Input: map[string]any{
+						"domains":    domainAnys,
+						"confidence": confidence,
+						"ambiguous":  ambiguous,
+						"reasoning":  "mock classification",
+					},
+				},
+			},
+		},
+		Usage: Usage{InputTokens: 300, OutputTokens: 40},
 	}
 }
 

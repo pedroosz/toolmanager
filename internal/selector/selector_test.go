@@ -3,6 +3,7 @@ package selector
 import (
 	"testing"
 
+	"github.com/pedroosz/toolmanager/internal/classifier"
 	"github.com/pedroosz/toolmanager/internal/registry"
 )
 
@@ -127,6 +128,90 @@ func TestTotalToolsPreserved(t *testing.T) {
 		if total != 65 {
 			t.Errorf("page %q: expected 65 total tools, got %d", page, total)
 		}
+	}
+}
+
+func TestSelectWithIntentNarrow(t *testing.T) {
+	s := newSelector()
+	intent := classifier.Intent{
+		Domains:    []registry.Domain{registry.DomainContacts},
+		Confidence: 0.95,
+	}
+
+	result := s.SelectWithIntent("", intent)
+	names := toolNames(result.NonDeferred)
+
+	// Essentials always present.
+	if !names["get_page_context"] || !names["navigate_to"] {
+		t.Error("essential tools missing from intent-narrowed result")
+	}
+	// Contact domain tools included.
+	if !names["contacts_count"] || !names["search_contacts"] {
+		t.Error("expected contact tools in narrowed selection")
+	}
+	// Deal tools excluded.
+	if names["get_deals"] {
+		t.Error("deal tools should not be included for a contacts-only intent")
+	}
+}
+
+func TestSelectWithIntentCrossDomain(t *testing.T) {
+	s := newSelector()
+	intent := classifier.Intent{
+		Domains: []registry.Domain{
+			registry.DomainProperties,
+			registry.DomainLists,
+			registry.DomainTasks,
+		},
+		Confidence: 0.88,
+	}
+
+	result := s.SelectWithIntent("", intent)
+	names := toolNames(result.NonDeferred)
+
+	for _, want := range []string{"search_properties", "create_list", "add_properties_to_list", "create_task"} {
+		if !names[want] {
+			t.Errorf("expected %q in cross-domain narrowed selection", want)
+		}
+	}
+	if names["send_email"] {
+		t.Error("did not expect email tools in property/list/task intent")
+	}
+}
+
+func TestSelectWithIntentAmbiguousWidens(t *testing.T) {
+	s := newSelector()
+	intent := classifier.Intent{
+		Domains:    []registry.Domain{registry.DomainProperties},
+		Confidence: 0.3,
+		Ambiguous:  true,
+	}
+
+	result := s.SelectWithIntent("", intent)
+	if len(result.NonDeferred) != 65 {
+		t.Errorf("ambiguous intent should widen to all 65 tools, got %d", len(result.NonDeferred))
+	}
+	if len(result.Deferred) != 0 {
+		t.Errorf("ambiguous intent should leave nothing deferred, got %d", len(result.Deferred))
+	}
+}
+
+func TestSelectWithIntentUnionsPageAndDomains(t *testing.T) {
+	s := newSelector()
+	intent := classifier.Intent{
+		Domains:    []registry.Domain{registry.DomainEmails},
+		Confidence: 0.9,
+	}
+
+	// Page says contacts; intent adds emails. Both should be in.
+	result := s.SelectWithIntent("contacts", intent)
+	names := toolNames(result.NonDeferred)
+
+	if !names["search_contacts"] {
+		t.Error("expected contact tools from page context")
+	}
+	if !names["send_email"] {
+		t.Error("expected email tools from intent domains")
 	}
 }
 

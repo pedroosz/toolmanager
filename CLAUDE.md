@@ -1,5 +1,7 @@
 # Tool Management System for CRM AI Agent
 
+> **Branch: `intent-decomposition`** — this branch implements the two-pass classifier-then-execute flow. The main branch uses Anthropic's native Tool Search Tool. Design decisions below describe **this branch's** architecture.
+
 ## Build & Test
 
 ```bash
@@ -14,28 +16,33 @@ No external dependencies — stdlib only.
 
 | Package | Role |
 |---|---|
-| `toolmanager.go` | Public API (Manager struct) |
+| `toolmanager.go` | Public API (Manager struct), two-pass orchestration |
 | `internal/registry/` | Tool catalog (65 tools, 11 domains) |
-| `internal/selector/` | Deferred vs. non-deferred split, page-aware promotion |
-| `internal/assembler/` | Builds API payload, token budgeting, trimming |
-| `internal/anthropic/` | Client interface, API types, mock |
+| `internal/classifier/` | Pass 1: Haiku call with forced `tool_choice` on `classify_intent` |
+| `internal/selector/` | `SelectWithIntent`: unions essentials + page tools + classified domains; widens on ambiguous |
+| `internal/assembler/` | `AssembleNarrow`: emits only selected tools, no search tool, no defer flags, token budgeting |
+| `internal/anthropic/` | Client interface, API types (incl. `ToolChoice`), mock with classifier queue |
 
 ```mermaid
 flowchart LR
-    A[User prompt + page context] --> B[Selector]
-    B -->|Picks non-deferred tools| C[Assembler]
-    C -->|Builds tools array with defer_loading flags + token budget enforcement| D[Client]
-    D --> E[Anthropic API]
+    A[User prompt + page] --> CLF[Classifier Pass 1]
+    CLF -->|domains + confidence| SEL[Selector.SelectWithIntent]
+    SEL --> ASM[Assembler.AssembleNarrow]
+    ASM --> EXE[Execution Pass 2]
+    EXE --> API[Anthropic API]
 ```
 
 ## Key Design Decisions
 
-- Uses Anthropic's native **Tool Search Tool** (BM25) for on-demand tool discovery instead of custom intent decomposition
-- **Page-aware pre-selection**: CRM page context promotes domain tools to non-deferred (e.g., contacts page → contact tools always loaded)
-- **Essential tools** (`get_page_context`, `navigate_to`) are never deferred or trimmed
-- Tool descriptions are written for BM25 search — they contain words users would naturally say
-- Token budget defaults to 30% of context window; excess tools are demoted to deferred
-- Token counting supports heuristic (fast, local) and exact (`count_tokens` API) modes via `UseExactTokenCount` config
+- **Two-pass intent decomposition**: pass 1 (Haiku, cheap) classifies the prompt into CRM domains via a forced `tool_choice` on `classify_intent`; pass 2 (Sonnet) runs with only those domains' tools
+- **Structured output via forced tool use**: classifier returns typed `{domains, confidence, ambiguous, reasoning}` instead of text-parsing
+- **Correctness-over-efficiency fallback**: low confidence (< `MinConfidence`) or `ambiguous=true` widens the selection to all 65 tools rather than risk missing the right one
+- **Page context unions with intent**: CRM page tools are always added on top of classified domains
+- **Multi-turn state is explicit**: caller persists `Response.Intent.Domains` and passes back as `Request.PriorDomains`; manager unions
+- **Essential tools** (`get_page_context`, `navigate_to`) are always included and never trimmed
+- **No on-demand discovery**: tools not classified in are dropped entirely — there is no server-side tool-search to recover them. That's the core trade-off vs. the main branch.
+- Token budget defaults to 30% of context window; excess tools are trimmed (essentials preserved)
+- Token counting supports heuristic and exact (`count_tokens` API) modes via `UseExactTokenCount` config
 
 ## Workflow Skills
 

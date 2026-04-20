@@ -189,6 +189,85 @@ func (a *Assembler) assemble(sel selector.Result, countTokens func([]*registry.T
 	return result
 }
 
+// AssembleNarrow produces the tools array for intent-decomposition mode:
+// no tool_search tool, no defer_loading flags. Only the selector's
+// NonDeferred list is shipped — anything not selected is dropped entirely,
+// because the second-pass call has no discovery mechanism to recover it.
+// Token budget trimming still applies; essentials are never trimmed.
+func (a *Assembler) AssembleNarrow(sel selector.Result) Result {
+	return a.assembleNarrow(sel, func(tools []*registry.Tool) int {
+		return EstimateToolSetTokens(tools)
+	}, false)
+}
+
+// AssembleNarrowWithTokenCount is AssembleNarrow using the count_tokens API
+// for exact budget enforcement during trim iterations.
+func (a *Assembler) AssembleNarrowWithTokenCount(ctx context.Context, client anthropic.Client, sel selector.Result, req anthropic.MessageRequest) Result {
+	countFn := func(tools []*registry.Tool) int {
+		countReq := req
+		countReq.Tools = make([]anthropic.Tool, 0, len(tools))
+		for _, t := range tools {
+			countReq.Tools = append(countReq.Tools, toAPITool(t, false))
+		}
+		count, err := client.CountTokens(ctx, countReq)
+		if err != nil {
+			a.config.Logger.Warn("count_tokens failed, falling back to estimate", "error", err)
+			return EstimateToolSetTokens(tools)
+		}
+		return count.InputTokens
+	}
+	return a.assembleNarrow(sel, countFn, true)
+}
+
+func (a *Assembler) assembleNarrow(sel selector.Result, countTokens func([]*registry.Tool) int, exact bool) Result {
+	budget := int(float64(a.config.ContextWindowTokens) * a.config.MaxToolBudgetRatio)
+
+	tools := make([]*registry.Tool, len(sel.NonDeferred))
+	copy(tools, sel.NonDeferred)
+
+	trimmed := 0
+	tokens := countTokens(tools)
+
+	for tokens > budget && len(tools) > 0 {
+		demoteIdx := -1
+		for i := len(tools) - 1; i >= 0; i-- {
+			if !isEssential(tools[i]) {
+				demoteIdx = i
+				break
+			}
+		}
+		if demoteIdx == -1 {
+			break
+		}
+		tools = append(tools[:demoteIdx], tools[demoteIdx+1:]...)
+		trimmed++
+		tokens = countTokens(tools)
+	}
+
+	apiTools := make([]anthropic.Tool, 0, len(tools))
+	for _, t := range tools {
+		apiTools = append(apiTools, toAPITool(t, false))
+	}
+
+	result := Result{
+		Tools:             apiTools,
+		NonDeferredTokens: tokens,
+		TokenCountExact:   exact,
+		DeferredCount:     0,
+		Trimmed:           trimmed,
+	}
+
+	a.config.Logger.Info("tools assembled (narrow)",
+		"non_deferred", len(tools),
+		"trimmed", trimmed,
+		"non_deferred_tokens", tokens,
+		"token_count_exact", exact,
+		"budget", budget,
+	)
+
+	return result
+}
+
 func toAPITool(t *registry.Tool, deferred bool) anthropic.Tool {
 	tool := anthropic.Tool{
 		Name:        t.Name,

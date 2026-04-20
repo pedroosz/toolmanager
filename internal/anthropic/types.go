@@ -2,11 +2,21 @@ package anthropic
 
 // MessageRequest represents a request to the Anthropic Messages API.
 type MessageRequest struct {
-	Model     string    `json:"model"`
-	MaxTokens int       `json:"max_tokens"`
-	System    string    `json:"system,omitempty"`
-	Messages  []Message `json:"messages"`
-	Tools     []Tool    `json:"tools"`
+	Model      string      `json:"model"`
+	MaxTokens  int         `json:"max_tokens"`
+	System     string      `json:"system,omitempty"`
+	Messages   []Message   `json:"messages"`
+	Tools      []Tool      `json:"tools"`
+	ToolChoice *ToolChoice `json:"tool_choice,omitempty"`
+}
+
+// ToolChoice controls whether and how the model calls tools.
+// Type is one of "auto", "any", "tool", or "none". When Type == "tool",
+// Name must be set to the tool the model is forced to call — this is how
+// the classifier gets structured JSON output.
+type ToolChoice struct {
+	Type string `json:"type"`
+	Name string `json:"name,omitempty"`
 }
 
 // Message represents a single message in the conversation.

@@ -1,14 +1,20 @@
 # Tool Management System for a CRM AI Agent
 
+> **Branch: `intent-decomposition`** — comparison artifact. The main branch uses Anthropic's native Tool Search Tool; this branch implements the two-pass **intent decomposition** approach that was considered and rejected there. Built on request to make the trade-offs concrete. See [`findings/approaches/01-intent-decomposition.md`](findings/approaches/01-intent-decomposition.md) and [the addendum below](#intent-decomposition-branch-notes).
+
 A Go library that manages how tools are registered, selected, and presented to Claude. Instead of loading all ~65 CRM tools into every request, this system gives the model only what it needs, when it needs it.
 
-## Approach
+## Approach (this branch)
 
-### Why Not Build Custom Tool Selection?
+This branch replaces the tool-search mechanism with an explicit two-pass flow:
 
-The first approach I considered was **intent decomposition**: parse the user's prompt into sub-actions, map each to a CRM domain, then load only tools from matched domains. This works but has real downsides — it requires two API calls per request (one to classify intent, one to execute), needs custom multi-turn state management, and creates a decomposition layer that must be maintained as tools evolve.
+1. **Pass 1 — Classify.** A cheap Haiku call with a forced `tool_choice` on a `classify_intent` tool. The tool schema enumerates every CRM domain and returns `{domains, confidence, ambiguous, reasoning}` as structured JSON.
+2. **Narrow.** The selector unions essentials + page-domain tools + classified domains. On low confidence or `ambiguous=true`, it widens back to the full 65 — correctness over efficiency on vague prompts.
+3. **Pass 2 — Execute.** The main Sonnet call is made with only the narrowed tool schemas. No `tool_search` server tool, no `defer_loading` flags.
 
-Instead, I discovered that Anthropic's API already solves this problem natively with the **[Tool Search Tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool)**.
+### Why the main branch rejected this
+
+The main branch uses Anthropic's native **[Tool Search Tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool)** (BM25). That gives most of the same benefit in a single API call, with no custom classifier to maintain, and it keeps prompt caching intact because deferred tools never touch the system-prompt prefix. Intent decomposition adds a round-trip per request, a decomposition layer to maintain, and custom multi-turn state.
 
 ### How It Works
 
@@ -33,11 +39,28 @@ Token counting supports two modes: a fast local **heuristic** (JSON size / 4) fo
 
 ```mermaid
 flowchart TD
-    A[User Prompt + Page Context] --> B[Selector]
-    B -->|Decides non-deferred vs. deferred based on page context| C[Assembler]
-    C -->|Builds tools array, enforces token budget, adds search tool| D[Client]
-    D -->|Sends to Anthropic API| E[Claude Sonnet 4.6]
+    A[User Prompt + Page] --> CLS[Classifier<br/>Haiku + forced tool_choice]
+    CLS -->|domains, confidence, ambiguous| SEL[Selector.SelectWithIntent]
+    P[Prior turn domains] --> SEL
+    A --> SEL
+    SEL -->|narrowed tool set| ASM[Assembler.AssembleNarrow<br/>token budget, no search tool]
+    ASM --> EXE[Execution call<br/>Sonnet with narrowed tools]
 ```
+
+## Intent decomposition branch notes
+
+- New package: `internal/classifier/` owns the first-pass call. Catalog of domain→tools is built once at construction and injected as the system prompt; the classifier tool schema's `domains` enum is built from the live registry.
+- `selector.SelectWithIntent(page, intent)` unions essentials + page tools + intent domains, and widens to all 65 on ambiguous intent.
+- `assembler.AssembleNarrow` emits only the selected tools — tools that weren't classified in are **dropped**, not deferred. There is no discovery fallback on this branch.
+- `MessageRequest` gained a `ToolChoice` field. `MockClient` routes classifier calls (forced tool_choice on `classify_intent`) to a separate `ClassifyResponses` queue so tests can script both passes independently.
+- Multi-turn is done via `Request.PriorDomains` — the caller persists `Response.Intent.Domains` between turns and passes it back in. The manager unions.
+
+### What this branch gives up vs. main
+
+- **Two round-trips per user turn** (one Haiku-cheap, one Sonnet).
+- **No on-demand discovery.** If the classifier misses a domain, that domain's tools are not in the second call — there is no server-side search to pull them in.
+- **Prompt caching gets harder.** The classifier catalog is stable and cacheable, but the execution call's tool set varies per request.
+- **Custom state management across turns** — the caller must thread `PriorDomains`.
 
 | Package | Responsibility |
 |---|---|
